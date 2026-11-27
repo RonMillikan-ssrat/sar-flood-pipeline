@@ -173,3 +173,27 @@ def test_psi():
     assert (psi_level(same), psi_level(0.15), psi_level(shifted)) == ("stable", "moderate", "major")
     flags = np.r_[np.ones(900), np.zeros(100)]                   # discrete feature
     assert len(psi_edges(flags)) <= 2 and psi(flags, flags, psi_edges(flags)) == 0.0
+
+
+def test_drift_rows_separate_flood_share_from_landscape():
+    """Same class-conditional distributions, different flood share: label-free PSI on an
+    event feature is high, the dry-only PSI is ~0, and the landscape feature (identical
+    before the flood) stays ~0 in both."""
+    import pandas as pd
+
+    from sarflood.lakehouse import drift_rows, feature_group
+
+    rng = np.random.default_rng(0)
+
+    def scene(n, share):
+        y = rng.random(n) < share
+        return pd.DataFrame({"vv": np.where(y, rng.normal(-18, 1, n), rng.normal(-8, 1, n)),
+                             "ref_vv": rng.normal(-9, 1, n), "y": y})
+
+    ref, cur = scene(40_000, 0.6), scene(40_000, 0.18)
+    rows = {r["feature"]: r for r in drift_rows(ref, cur, ["vv", "ref_vv"], "x", "holdout")}
+    assert rows["vv"]["psi_all"] > 0.25 and rows["vv"]["psi_dry"] < 0.02
+    assert rows["ref_vv"]["psi_all"] < 0.02 and rows["ref_vv"]["group"] == "landscape"
+    assert feature_group("dvv") == "event"
+    no_labels = drift_rows(ref.drop(columns="y"), cur.drop(columns="y"), ["vv"], "x", "h")
+    assert no_labels[0]["psi_dry"] is None and no_labels[0]["psi_all"] > 0.25

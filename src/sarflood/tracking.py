@@ -261,6 +261,23 @@ def fit_final(data: list, method: str, n_train: int, seed: int, gate_value: floa
     return int(mv.version), run.info.run_id
 
 
+def fit_key(report_sha256: str, method: str, n_train: int, seed: int) -> str:
+    """Identifies one final fit: same report, method, sample size and seed give the same
+    model, so a retried job finds the version instead of registering a duplicate."""
+    return f"{report_sha256[:16]}:{method}:{n_train}:{seed}"
+
+
+def find_version(tag: str, value: str) -> int | None:
+    """Newest registered version whose tag `tag` equals `value`. Fetches each version
+    (UC search results carry no tags); fine for a registry of tens of versions."""
+    client = _client()
+    hits = [int(m.version) for m in client.search_model_versions(f"name = '{model_name()}'")]
+    for v in sorted(hits, reverse=True):
+        if client.get_model_version(model_name(), str(v)).tags.get(tag) == value:
+            return v
+    return None
+
+
 def _client():
     from mlflow import MlflowClient
 

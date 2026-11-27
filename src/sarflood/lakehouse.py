@@ -219,6 +219,44 @@ PSI_BINS = 10
 PSI_EPS = 1e-4
 PSI_LEVELS = ((0.10, "stable"), (0.25, "moderate"))   # >= 0.25: "major"
 
+# Reference-pass features describe the ground before the flood: independent of how much
+# of the scene later flooded, so their drift is landscape/geometry shift. Everything else
+# mixes event differences with the flood share (flood and dry pixels differ strongly),
+# which is why gold_drift also reports a dry-pixels-only PSI when labels exist.
+LANDSCAPE_FEATURES = ("ref_vv", "ref_vh")
+
+
+def feature_group(feature: str) -> str:
+    return "landscape" if feature in LANDSCAPE_FEATURES else "event"
+
+
+def drift_rows(ref, cur, features, aoi: str, role: str) -> list[dict]:
+    """PSI per feature of `cur` against `ref` (pandas frames with the feature columns
+    and, optionally, a boolean 'y'). psi_all is label-free; psi_dry compares dry pixels
+    only (None without labels), removing the flood-share effect from event features."""
+    import numpy as np
+
+    has_y = "y" in ref.columns and "y" in cur.columns
+    ref_dry = ref[~ref["y"].astype(bool)] if has_y else None
+    cur_dry = cur[~cur["y"].astype(bool)] if has_y else None
+    rows = []
+    for f in features:
+        r = np.asarray(ref[f], float)
+        edges = psi_edges(r)
+        p_all = psi(r, np.asarray(cur[f], float), edges)
+        p_dry = None
+        if has_y and len(ref_dry) and len(cur_dry):
+            rd = np.asarray(ref_dry[f], float)
+            p_dry = psi(rd, np.asarray(cur_dry[f], float), psi_edges(rd))
+        rows.append({"aoi": aoi, "role": role, "feature": f, "group": feature_group(f),
+                     "psi_all": round(p_all, 4), "level_all": psi_level(p_all),
+                     "psi_dry": None if p_dry is None else round(p_dry, 4),
+                     "level_dry": None if p_dry is None else psi_level(p_dry),
+                     "n_reference": len(ref), "n_aoi": len(cur),
+                     "n_reference_dry": None if ref_dry is None else len(ref_dry),
+                     "n_aoi_dry": None if cur_dry is None else len(cur_dry)})
+    return rows
+
 
 def psi_edges(reference, n_bins: int = PSI_BINS):
     """Interior bin edges at the reference distribution's quantiles (deduplicated, so a

@@ -28,6 +28,7 @@ dbutils.library.restartPython()  # noqa: F821
 
 # COMMAND ----------
 
+import hashlib
 import json
 import os
 from datetime import UTC, datetime
@@ -104,13 +105,22 @@ for aoi, f in res["folds"].items():
 
 # COMMAND ----------
 
-tags = {"source": "databricks"}
-parent = tracking.log_report(report, tags=tags)
+
+sha = hashlib.sha256(report.read_bytes()).hexdigest()
+key = tracking.fit_key(sha, METHOD, N_TRAIN, SEED)
+tags = {"source": "databricks", "fit_key": key}
+parent = tracking.log_report(report, tags={"source": "databricks"})
 print(f"report run: {parent or 'already logged (same SHA-256)'}")
 gate = tracking.gate_value_from_report(report, METHOD)
-version, run_id = tracking.fit_final(train, METHOD, N_TRAIN, SEED, gate, report.name, tags)
-print(f"registered {tracking.model_name()} v{version} ({METHOD}); "
-      f"gate {tracking.GATE_METRIC} = {gate:.4f}")
+# Idempotent across retries: a serverless task retry re-runs this cell; the same report,
+# method, sample size and seed give the same model, so reuse its version.
+version = tracking.find_version("fit_key", key)
+if version is None:
+    version, run_id = tracking.fit_final(train, METHOD, N_TRAIN, SEED, gate, report.name, tags)
+    print(f"registered {tracking.model_name()} v{version} ({METHOD}); "
+          f"gate {tracking.GATE_METRIC} = {gate:.4f}")
+else:
+    print(f"already registered as v{version} (fit_key {key}); not registering again")
 
 # COMMAND ----------
 
@@ -155,8 +165,11 @@ for aoi in HOLDOUT:
     del d, prob
 
 scores = pd.DataFrame(scores)
+HS = f"{CS}.gold_holdout_scores"
+if spark.catalog.tableExists(HS):  # noqa: F821
+    spark.sql(f"DELETE FROM {HS} WHERE model_version = {version}")  # noqa: F821  (re-run: replace)
 (spark.createDataFrame(scores).write.format("delta").mode("append")  # noqa: F821
- .saveAsTable(f"{CS}.gold_holdout_scores"))
+ .saveAsTable(HS))
 print(scores.drop(columns=["scored_at", "mlflow_run"]).round(3).to_string(index=False))
 
 # COMMAND ----------

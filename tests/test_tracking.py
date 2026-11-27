@@ -211,3 +211,15 @@ def test_registry_table_with_uc_style_search_results(store, tmp_path, monkeypatc
     monkeypatch.setattr(MlflowClient, "search_model_versions", uc_like)
     rows = tracking.registry_table()
     assert rows[0]["version"] == v and rows[0]["method"] == "logreg"
+
+
+def test_find_version_by_fit_key(store, tmp_path):
+    from tests.test_pixels import make_aoi
+
+    key = tracking.fit_key("ab" * 32, "logreg", 1000, 0)
+    assert key == "abababababababab:logreg:1000:0"
+    assert tracking.find_version("fit_key", key) is None
+    v, _ = tracking.fit_final([make_aoi(tmp_path, "a", 1)], "logreg", 1000, 0, 0.7, "r",
+                              {"fit_key": key})
+    assert tracking.find_version("fit_key", key) == v
+    assert tracking.find_version("fit_key", "other") is None

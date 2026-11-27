@@ -5,10 +5,18 @@
 # MAGIC * `gold_feature_stats`: per AOI and feature, count, mean, std, p01/p50/p99, and the
 # MAGIC   AOI's flood share.
 # MAGIC * `gold_drift`: population stability index (PSI) of each feature for each AOI against
-# MAGIC   the pooled training AOIs. PSI uses **no labels**: it compares where the inputs fall,
-# MAGIC   so it can flag a new scene (e.g. Bangladesh, or Houston's urban landscape) before
-# MAGIC   anyone labels it. Conventional reading: < 0.10 stable, 0.10-0.25 moderate,
+# MAGIC   the pooled training AOIs. Conventional reading: < 0.10 stable, 0.10-0.25 moderate,
 # MAGIC   >= 0.25 major shift. Training AOIs are scored too, as a within-region baseline.
+# MAGIC   * `psi_all` uses **no labels**, so it can flag a new scene before anyone labels it.
+# MAGIC     On event features it also moves with the flood share (flood and dry pixels differ),
+# MAGIC     so a scene that is simply less flooded looks drifted.
+# MAGIC   * `group = 'landscape'` (reference-pass `ref_vv`, `ref_vh`): the ground before the
+# MAGIC     flood, untouched by flood share. Label-free landscape/geometry shift.
+# MAGIC   * `psi_dry`: dry pixels only (needs labels), the event features without the
+# MAGIC     flood-share effect.
+# MAGIC
+# MAGIC   Drift measures covariate shift (the inputs changed). It cannot see label or concept
+# MAGIC   shift (what "flood" means changed, as at Sanghar): that needs labelled holdouts.
 
 # COMMAND ----------
 
@@ -26,7 +34,7 @@ import pandas as pd
 from pyspark.sql import functions as F
 
 from sarflood.features import FEATURES
-from sarflood.lakehouse import psi, psi_edges, psi_level
+from sarflood.lakehouse import drift_rows
 
 for k, v in {"catalog": "workspace", "schema": "sarflood", "train_aois":
              "larkana,shikarpur,jacobabad", "sample_rows": "300000", "seed": "0"}.items():
@@ -61,30 +69,30 @@ def sample(aois: list[str]) -> pd.DataFrame:
     sub = SILVER.where(F.col("aoi").isin(aois))
     n = sub.count()
     frac = min(1.0, N / max(n, 1))
-    return sub.sample(withReplacement=False, fraction=frac, seed=SEED).select(*FEATURES).toPandas()
+    return (sub.sample(withReplacement=False, fraction=frac, seed=SEED)
+            .select(*FEATURES, "y").toPandas())
 
 
 ref = sample(TRAIN)
-edges = {f: psi_edges(ref[f].to_numpy()) for f in FEATURES}
 drift = []
 for aoi in sorted(wide["aoi"]):
-    cur = sample([aoi])
-    for f in FEATURES:
-        v = psi(ref[f].to_numpy(), cur[f].to_numpy(), edges[f])
-        drift.append({"aoi": aoi, "role": "train" if aoi in TRAIN else "holdout", "feature": f,
-                      "psi": round(v, 4), "level": psi_level(v),
-                      "n_reference": len(ref), "n_aoi": len(cur)})
+    drift += drift_rows(ref, sample([aoi]), FEATURES, aoi, "train" if aoi in TRAIN else "holdout")
 drift = pd.DataFrame(drift)
 (spark.createDataFrame(drift).write.format("delta").mode("overwrite")  # noqa: F821
  .option("overwriteSchema", "true").saveAsTable(f"{CS}.gold_drift"))
 
 # COMMAND ----------
 
-by_aoi = (drift.groupby(["aoi", "role"])
-          .agg(max_psi=("psi", "max"), mean_psi=("psi", "mean"),
-               n_major=("level", lambda s: int((s == "major").sum())))
-          .reset_index().sort_values("max_psi"))
-print(by_aoi.to_string(index=False))
+
+def worst(group: str, col: str):
+    sub = drift[drift["group"] == group]
+    return sub.groupby("aoi")[col].max().rename(f"{group}_{col}_max")
+
+
+by_aoi = pd.concat([drift.groupby("aoi")["role"].first(), worst("landscape", "psi_all"),
+                    worst("event", "psi_all"), worst("event", "psi_dry")], axis=1)
+by_aoi = by_aoi.reset_index().sort_values("event_psi_dry_max")
+print(by_aoi.round(3).to_string(index=False))
 print()
-print(drift.pivot(index="feature", columns="aoi", values="psi").round(3).to_string())
+print(drift.pivot(index="feature", columns="aoi", values="psi_dry").round(3).to_string())
 dbutils.notebook.exit(json.dumps(by_aoi.round(4).to_dict(orient="records")))  # noqa: F821
