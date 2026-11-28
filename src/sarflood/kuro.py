@@ -12,7 +12,12 @@ Hugging Face (orion-ai-lab/Kuro-Siwo-Webdataset) is ~47 GB train + ~123 GB test,
     dem.npy
     mask.npy                      0 no water, 1 permanent water, 2 flood
     valid_mask.npy                1 valid, 0 invalid
-    info.json                     metadata (activation id, AOI id, ...)
+    info.json                     metadata: actid, aoiid, flood_date, geom (EPSG:3857
+                                  tile polygon), grid_id, pflood, pwater, pcovered, ...
+
+Every .npy is float32 of shape (1, 224, 224); backscatter is linear power (median VV
+~0.10, about -10 dB) with rare very bright outliers (max > 2000), so convert to dB and
+clip before use. Confirmed on test_GRD/shard-00011 (2026-11-28).
 
 This module streams a shard without extracting it (tarfile "r|" mode reads members in
 order, so memory holds one sample at a time) and summarizes what is inside: the spike
@@ -46,7 +51,9 @@ def split_key(member_name: str) -> tuple[str, str]:
 
 def _decode(fieldname: str, data: bytes):
     if fieldname.endswith(".npy"):
-        return np.load(io.BytesIO(data), allow_pickle=False)
+        a = np.load(io.BytesIO(data), allow_pickle=False)
+        # Kuro Siwo stores every array as (1, 224, 224): drop the band axis.
+        return a[0] if a.ndim == 3 and a.shape[0] == 1 else a
     if fieldname.endswith(".json"):
         return json.loads(data)
     return data

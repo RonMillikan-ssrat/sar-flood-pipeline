@@ -35,7 +35,7 @@ Format differences to handle in the loader:
 | | Kuro Siwo GRD | This repo |
 |---|---|---|
 | Pixel size | 10 m, 224 x 224 tiles | 20 m change grid |
-| Values | linear backscatter (to be confirmed in the spike) | dB |
+| Values | linear power, float32 (1, 224, 224) per band; rare outliers > 2000 (confirmed) | dB |
 | Pre-flood | two images (`sec1`, `sec2`) | one reference pass |
 | Labels | 0 no water, 1 permanent water, 2 flood; `valid_mask` | EMS flood 0/1, permanent water excluded via hydrography |
 | Extras | DEM per tile | none yet (HAND/DEM is on the to-do list) |
@@ -47,9 +47,9 @@ Format differences to handle in the loader:
 ```bash
 df -h ~                                   # ~6 GB needed now, ~170 GB for phase 1
 mkdir -p ~/data/kurosiwo && cd ~/data/kurosiwo
+# filenames are positional; --include takes one pattern and is ignored when names are given
 uvx --from huggingface_hub hf download orion-ai-lab/Kuro-Siwo-Webdataset \
-    --repo-type dataset --include "train_GRD/shard-00004.tar" "test_GRD/shard-00011.tar" \
-    --local-dir .
+    train_GRD/shard-00004.tar test_GRD/shard-00011.tar --repo-type dataset --local-dir .
 cd ~/devl/sar-flood-pipeline
 .venv/bin/sarflood kuro-inspect ~/data/kurosiwo/train_GRD/shard-00004.tar \
     --out data/kuro/inspect_train_00004.json --preview data/kuro/preview_train_00004.png

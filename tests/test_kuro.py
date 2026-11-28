@@ -25,15 +25,15 @@ def make_shard(path, n=3, size=16):
         for i in range(n):
             key = f"grd/s{i:03d}"
             for b in kuro.BANDS:
-                _add(tf, f"{key}.{b}.npy", _npy(rng.uniform(0.01, 0.2, (size, size)).astype("f4")))
+                _add(tf, f"{key}.{b}.npy", _npy(rng.uniform(0.01, 0.2, (1, size, size)).astype("f4")))
             mask = np.zeros((size, size), "f4")
             if i > 0:
                 mask[:4] = 2
                 mask[4:6] = 1
-            _add(tf, f"{key}.mask.npy", _npy(mask))
+            _add(tf, f"{key}.mask.npy", _npy(mask[None]))
             valid = np.ones((size, size), "f4")
             valid[-1] = 0
-            _add(tf, f"{key}.valid_mask.npy", _npy(valid))
+            _add(tf, f"{key}.valid_mask.npy", _npy(valid[None]))
             _add(tf, f"{key}.info.json", json.dumps({"actid": 100 + (i % 2), "aoiid": 1}).encode())
     return path
 
@@ -49,6 +49,7 @@ def test_iter_samples_groups_fields_and_limits(tmp_path):
     assert len(samples) == 3
     assert set(samples[0]) >= {"__key__", "flood_vv", "mask", "info"}
     assert samples[1]["info"]["actid"] == 101
+    assert samples[0]["flood_vv"].shape == (16, 16)   # (1, H, W) on disk
     assert len(list(kuro.iter_samples(shard, limit=2))) == 2
 
 
