@@ -161,3 +161,76 @@ def test_holdout_scoring_and_logging(store, tmp_path):
     assert tracking.log_holdout("c", v, tags, res, {}, force=True) is not None
     res["labels_version"] = "3-rb60"
     assert tracking.log_holdout("c", v, tags, res, {}) is not None      # new labels: logged
+
+
+def test_backend_names(monkeypatch):
+    monkeypatch.delenv("SARFLOOD_MLFLOW", raising=False)
+    monkeypatch.delenv("SARFLOOD_MODEL_NAME", raising=False)
+    assert tracking.experiment_name("sarflood-loao") == "sarflood-loao"
+    assert tracking.model_name() == "sarflood-pixel-flood"
+    monkeypatch.setenv("SARFLOOD_MLFLOW", "databricks")
+    monkeypatch.setenv("SARFLOOD_EXPERIMENT_PREFIX", "/Users/me@x.com/")
+    assert tracking.experiment_name("sarflood-loao") == "/Users/me@x.com/sarflood-loao"
+    assert tracking.model_name() == "workspace.sarflood.pixel_flood"
+    monkeypatch.setenv("SARFLOOD_MODEL_NAME", "cat.sch.m")
+    assert tracking.model_name() == "cat.sch.m"
+    monkeypatch.setenv("SARFLOOD_EXPERIMENT_PREFIX", "Users/me")
+    with pytest.raises(ValueError, match="absolute"):
+        tracking.experiment_name("x")
+    monkeypatch.setenv("SARFLOOD_MLFLOW", "dbx")
+    with pytest.raises(ValueError, match="local' or 'databricks"):
+        tracking.backend()
+
+
+def test_fit_final_logs_signature(store, tmp_path):
+    from mlflow.models import get_model_info
+
+    from tests.test_pixels import make_aoi
+
+    v, _ = tracking.fit_final([make_aoi(tmp_path, "a", 1)], "logreg", 1000, 0, 0.7, "r", {})
+    info = get_model_info(f"models:/{tracking.model_name()}/{v}")
+    assert info.signature is not None                  # Unity Catalog requires one
+
+
+def test_registry_table_with_uc_style_search_results(store, tmp_path, monkeypatch):
+    """UC returns ModelVersionSearch objects whose .tags raises; registry_table must
+    fetch each version instead of reading tags from the search results."""
+    from mlflow import MlflowClient
+    from mlflow.entities.model_registry.model_version_search import ModelVersionSearch
+
+    from tests.test_pixels import make_aoi
+
+    v, _ = tracking.fit_final([make_aoi(tmp_path, "a", 1)], "logreg", 1000, 0, 0.7, "r", {})
+    real = MlflowClient.search_model_versions
+
+    def uc_like(self, *a, **k):
+        return [ModelVersionSearch(name=m.name, version=m.version,
+                                   creation_timestamp=m.creation_timestamp)
+                for m in real(self, *a, **k)]
+
+    monkeypatch.setattr(MlflowClient, "search_model_versions", uc_like)
+    rows = tracking.registry_table()
+    assert rows[0]["version"] == v and rows[0]["method"] == "logreg"
+
+
+def test_find_version_by_fit_key(store, tmp_path):
+    from tests.test_pixels import make_aoi
+
+    key = tracking.fit_key("ab" * 32, "logreg", 1000, 0)
+    assert key == "abababababababab:logreg:1000:0"
+    assert tracking.find_version("fit_key", key) is None
+    v, _ = tracking.fit_final([make_aoi(tmp_path, "a", 1)], "logreg", 1000, 0, 0.7, "r",
+                              {"fit_key": key})
+    assert tracking.find_version("fit_key", key) == v
+    assert tracking.find_version("fit_key", "other") is None
+
+
+def test_promote_rejects_tie(store, tmp_path):
+    from tests.test_pixels import make_aoi
+
+    data = [make_aoi(tmp_path, "a", 1)]
+    v1, _ = tracking.fit_final(data, "logreg", 1000, 0, 0.80, "r", {})
+    v2, _ = tracking.fit_final(data, "logreg", 1000, 0, 0.80, "r", {})
+    tracking.promote(v1)
+    assert tracking.promote(v2).startswith("REJECTED")
+    assert tracking.promote(v2, force=True).startswith("PROMOTED")

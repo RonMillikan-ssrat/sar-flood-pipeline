@@ -33,7 +33,8 @@ terrain, a drift check flags it, and the model registry refuses to promote it.
 | Orchestration: per-event processing (mapped per AOI, SNAP pool of 1), train → log → register → gated promote, rollback | Airflow DAGs `sarflood_process_event`, `sarflood_train_and_register`, `sarflood_rollback_champion` | **built** |
 | Holdout AOIs never used in training (EMSR631 Sanghar/Khipro, EMSR229 Houston): champion vs rule A with all-flood baseline, AUC/AP; logged to MLflow | `sarflood score-holdout`, `ems_legacy.py` | **done** (table below) |
 | Label definition versioning; gate comparisons refused across versions | `labels.LABELS_VERSION`, `registry promote` | **built** |
-| Label-free drift checks (e.g. Bangladesh) | | todo |
+| Lakehouse on Databricks (Free Edition, serverless): Volume landing, bronze/silver/gold Delta tables, the train-register-gate-holdout loop with a Unity Catalog registry; reproduces the desktop results | `databricks/` bundle, `lakehouse.py`, `dbx.py`, `scripts/upload_to_volume.py` | **built** ([results](databricks/README.md#phase-1-results-2026-11-27-free-edition-serverless)) |
+| Label-free drift checks (PSI vs training AOIs; landscape vs event features, dry-only PSI) | `gold_drift`, `lakehouse.drift_rows` | **built** |
 
 ## Results so far
 
