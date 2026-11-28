@@ -223,3 +223,14 @@ def test_find_version_by_fit_key(store, tmp_path):
                               {"fit_key": key})
     assert tracking.find_version("fit_key", key) == v
     assert tracking.find_version("fit_key", "other") is None
+
+
+def test_promote_rejects_tie(store, tmp_path):
+    from tests.test_pixels import make_aoi
+
+    data = [make_aoi(tmp_path, "a", 1)]
+    v1, _ = tracking.fit_final(data, "logreg", 1000, 0, 0.80, "r", {})
+    v2, _ = tracking.fit_final(data, "logreg", 1000, 0, 0.80, "r", {})
+    tracking.promote(v1)
+    assert tracking.promote(v2).startswith("REJECTED")
+    assert tracking.promote(v2, force=True).startswith("PROMOTED")

@@ -28,6 +28,13 @@ dbutils.library.restartPython()  # noqa: F821
 
 # COMMAND ----------
 
+import sarflood
+
+print("sarflood", sarflood.__version__, "source", sarflood.source_hash(),
+      "(should match the hash upload_to_volume.py printed)")
+
+# COMMAND ----------
+
 import json
 
 import pandas as pd

@@ -19,6 +19,13 @@ dbutils.library.restartPython()  # noqa: F821  (dbutils/spark are notebook globa
 
 # COMMAND ----------
 
+import sarflood
+
+print("sarflood", sarflood.__version__, "source", sarflood.source_hash(),
+      "(should match the hash upload_to_volume.py printed)")
+
+# COMMAND ----------
+
 import json
 from datetime import UTC, datetime
 from pathlib import Path

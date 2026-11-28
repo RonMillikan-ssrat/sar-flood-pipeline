@@ -28,6 +28,13 @@ dbutils.library.restartPython()  # noqa: F821
 
 # COMMAND ----------
 
+import sarflood
+
+print("sarflood", sarflood.__version__, "source", sarflood.source_hash(),
+      "(should match the hash upload_to_volume.py printed)")
+
+# COMMAND ----------
+
 import hashlib
 import json
 import os
@@ -108,7 +115,8 @@ for aoi, f in res["folds"].items():
 
 sha = hashlib.sha256(report.read_bytes()).hexdigest()
 key = tracking.fit_key(sha, METHOD, N_TRAIN, SEED)
-tags = {"source": "databricks", "fit_key": key}
+tags = {"source": "databricks", "fit_key": key,
+        "sarflood_source": sarflood.source_hash()}
 parent = tracking.log_report(report, tags={"source": "databricks"})
 print(f"report run: {parent or 'already logged (same SHA-256)'}")
 gate = tracking.gate_value_from_report(report, METHOD)
@@ -174,7 +182,7 @@ print(scores.drop(columns=["scored_at", "mlflow_run"]).round(3).to_string(index=
 
 # COMMAND ----------
 
-summary = {"version": version, "gate": round(gate, 6), "decision": decision,
+summary = {"version": version, "sarflood_source": sarflood.source_hash(), "gate": round(gate, 6), "decision": decision,
            "holdout": scores[["aoi", "who", "iou", "auc", "ap"]].round(4).to_dict(orient="records")}
 if refused:
     # Fail after the holdouts are logged: the evidence a person needs is already there.

@@ -104,7 +104,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.wheel:
         put_file(w, args.wheel, f"{vol}/wheels/{args.wheel.name}")
-        print(f"wheel  {args.wheel.name} -> {vol}/wheels/")
+        from sarflood import wheel_source_hash
+
+        print(f"wheel  {args.wheel.name} -> {vol}/wheels/  "
+              f"(source {wheel_source_hash(args.wheel)})")
 
     n_up = n_skip = 0
     for pr in pairs:

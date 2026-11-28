@@ -14,7 +14,8 @@ $DATA_ROOT/mlflow/. Set MLFLOW_TRACKING_URI to use a server instead.
    labels for the cut, from the LOAO report) is stored as a version tag.
 
 3. promote() / rollback(): alias 'champion' moves to a candidate only if the
-   candidate's gate metric beats the champion's by at least min_delta (or force).
+   candidate's gate metric beats the champion's by more than min_delta (or force);
+   a tie is rejected, so retraining an identical model does not move the alias.
    The displaced champion gets alias 'previous'; rollback swaps them back.
    Versions whose gate values were computed on different label definitions
    (tag labels_version; untagged = "1") are not compared: promote refuses, and a
@@ -330,9 +331,9 @@ def promote(version: int, min_delta: float = 0.0, force: bool = False) -> str:
                              "label definitions and are not comparable. Review both, then "
                              "promote with --force if the candidate should replace the champion")
         c, ch = float(cand.tags["gate_value"]), float(champ.tags["gate_value"])
-        if c < ch + min_delta:
+        if c <= ch + min_delta:
             return (f"REJECTED: v{version} {GATE_METRIC}={c:.4f} does not beat champion "
-                    f"v{champ_v} ({ch:.4f}) by >= {min_delta}")
+                    f"v{champ_v} ({ch:.4f}) by more than {min_delta}")
     if champ_v is not None:
         client.set_registered_model_alias(model_name(), "previous", str(champ_v))
     client.set_registered_model_alias(model_name(), "champion", str(version))

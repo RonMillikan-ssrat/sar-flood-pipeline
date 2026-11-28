@@ -108,11 +108,45 @@ cannot see. Covariate drift and label/concept shift need separate monitors; the
 second needs labelled holdouts.
 
 The first version's PSI also moved with the flood share (Khipro is 18% flooded vs ~60%
-in training, and flood and dry pixels differ strongly). `gold_drift` therefore now
-reports, per feature, `psi_all` (label-free), `group` (`landscape` = reference-pass
-features, unaffected by the flood share) and `psi_dry` (dry pixels only).
+in training, and flood and dry pixels differ strongly). `gold_drift` therefore reports,
+per feature, `psi_all` (label-free), `group` (`landscape` = the reference-pass features
+`ref_vv`/`ref_vh`, the ground before the flood, unaffected by flood share; `event` = the
+rest) and `psi_dry` (dry pixels only, needs labels). Max PSI per group:
+
+| AOI | Role | Landscape | Event, all pixels | Event, dry pixels | Model AUC |
+|---|---|---|---|---|---|
+| Larkana | train | 0.038 | 0.051 | 0.112 | |
+| Shikarpur | train | 0.007 | 0.047 | 0.199 | |
+| Jacobabad | train | 0.044 | 0.106 | 0.326 | |
+| Khipro | holdout | 0.502 | 1.904 | 1.289 | 0.907 |
+| Sanghar | holdout | 1.314 | 0.791 | 1.423 | 0.815 |
+| Houston | holdout | 1.948 | 3.304 | 1.546 | 0.910 |
+
+* Flood share inflated event drift for the two least-flooded holdouts (Khipro 1.90 ->
+  1.29, Houston 3.30 -> 1.55 on dry pixels only), but what remains is still 4-5x the
+  training range: the shift is real.
+* Sanghar's drift is mainly landscape (1.31 > 0.79 event): same track and reference
+  date as training, different ground. Its dry-only PSI rises rather than falls, as
+  expected when its flood share is close to training.
+* Dry-only PSI runs higher everywhere (fewer pixels, dry land differs between AOIs), so
+  the 0.10/0.25 thresholds don't apply to it: Jacobabad, a training AOI, reads 0.33.
+  Use the training-AOI maximum as the baseline.
+* With flood share removed the holdouts rank Khipro < Sanghar < Houston, while the model
+  does worst on Sanghar. Drift says a scene differs from training, not that the model
+  will fail on it.
+
+**Promotion gate.** A candidate must beat the champion's gate value by more than
+`min_delta`; a tie is rejected, so retraining an identical model does not move the
+`champion` alias.
+
+**Which code ran.** The wheel keeps the name `sarflood-0.1.0` across builds, so a stale
+copy on the Volume installs silently (this happened once: `ImportError: drift_rows`).
+`upload_to_volume.py --wheel` prints the wheel's source hash, every notebook prints
+`sarflood.source_hash()` after install, and the train task stores it on the model
+version as `sarflood_source`. The two hashes should match.
 
 **Idempotency.** A serverless task retry re-ran the train notebook and registered two
 versions for one run. Final fits now carry a `fit_key` tag (report SHA-256, method,
 sample size, seed); a retry finds the version instead of registering it again, and
 `gold_holdout_scores` replaces a version's rows rather than appending duplicates.
+Verified: a second `--only train` run reused v4 with identical gate and holdout scores.
