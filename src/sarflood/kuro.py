@@ -1,0 +1,206 @@
+"""Kuro Siwo GRD (webdataset shards) reader and inspector.
+
+Kuro Siwo (Bountos et al., NeurIPS 2024 Datasets & Benchmarks, CC BY) is a manually
+annotated Sentinel-1 flood dataset: 43 events, 224x224 tiles at 10 m, each with a
+post-flood image, two pre-flood images and a DEM. The labelled GRD webdataset on
+Hugging Face (orion-ai-lab/Kuro-Siwo-Webdataset) is ~47 GB train + ~123 GB test, as
+~10.9 GB tar shards. Per sample (files share a key prefix):
+
+    flood_vv.npy  flood_vh.npy    post-flood
+    sec1_vv.npy   sec1_vh.npy     first pre-flood
+    sec2_vv.npy   sec2_vh.npy     second pre-flood
+    dem.npy
+    mask.npy                      0 no water, 1 permanent water, 2 flood
+    valid_mask.npy                1 valid, 0 invalid
+    info.json                     metadata (activation id, AOI id, ...)
+
+This module streams a shard without extracting it (tarfile "r|" mode reads members in
+order, so memory holds one sample at a time) and summarizes what is inside: the spike
+step before any training code depends on the format.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import tarfile
+from collections import Counter, defaultdict
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+
+BANDS = ("flood_vv", "flood_vh", "sec1_vv", "sec1_vh", "sec2_vv", "sec2_vh", "dem")
+MASK_CLASSES = {0: "no_water", 1: "permanent_water", 2: "flood"}
+DB_FLOOR = 1e-6   # linear power floor before 10*log10
+
+
+def split_key(member_name: str) -> tuple[str, str]:
+    """Webdataset convention: key = dir + basename up to the first dot; rest = field.
+    'train/ab12.flood_vv.npy' -> ('train/ab12', 'flood_vv.npy')."""
+    head, _, base = member_name.rpartition("/")
+    stem, _, ext = base.partition(".")
+    return (f"{head}/{stem}" if head else stem), ext
+
+
+def _decode(fieldname: str, data: bytes):
+    if fieldname.endswith(".npy"):
+        return np.load(io.BytesIO(data), allow_pickle=False)
+    if fieldname.endswith(".json"):
+        return json.loads(data)
+    return data
+
+
+def iter_samples(shard: str | Path, limit: int | None = None) -> Iterator[dict]:
+    """Yield {'__key__': key, '<field without extension>': value, ...} per sample.
+    Assumes a sample's files are contiguous in the tar (true for webdataset writers)."""
+    cur_key, cur, n = None, {}, 0
+    with tarfile.open(shard, "r|*") as tf:
+        for m in tf:
+            if not m.isfile():
+                continue
+            key, fieldname = split_key(m.name)
+            if cur_key is not None and key != cur_key:
+                yield cur
+                n += 1
+                if limit is not None and n >= limit:
+                    return
+                cur = {}
+            cur_key = key
+            cur["__key__"] = key
+            cur[fieldname.rsplit(".", 1)[0]] = _decode(fieldname, tf.extractfile(m).read())
+    if cur and (limit is None or n < limit):
+        yield cur
+
+
+def to_db(x: np.ndarray) -> np.ndarray:
+    return 10.0 * np.log10(np.maximum(x.astype(np.float32), DB_FLOOR))
+
+
+def event_id(info: dict) -> str:
+    """Activation id ('actid' in Kuro Siwo's loader), else a placeholder."""
+    for k in ("actid", "activation", "act_id"):
+        if k in info:
+            return str(info[k])
+    return "unknown"
+
+
+@dataclass
+class ShardSummary:
+    n_samples: int = 0
+    fields: Counter = field(default_factory=Counter)
+    shapes: dict = field(default_factory=dict)
+    info_keys: list = field(default_factory=list)
+    info_example: dict = field(default_factory=dict)
+    per_event: Counter = field(default_factory=Counter)
+    class_pixels: Counter = field(default_factory=Counter)      # valid pixels only
+    event_class_pixels: dict = field(default_factory=lambda: defaultdict(Counter))
+    valid_pixels: int = 0
+    total_pixels: int = 0
+    tiles_with_flood: int = 0
+    band_values: dict = field(default_factory=lambda: defaultdict(list))
+
+    def as_dict(self) -> dict:
+        n_valid = max(self.valid_pixels, 1)
+        bands = {}
+        for b, chunks in self.band_values.items():
+            v = np.concatenate(chunks) if chunks else np.array([], np.float32)
+            v = v[np.isfinite(v)]
+            if v.size == 0:
+                continue
+            row = {"p01": float(np.percentile(v, 1)), "p50": float(np.median(v)),
+                   "p99": float(np.percentile(v, 99)), "min": float(v.min()),
+                   "max": float(v.max()), "frac_negative": float((v < 0).mean())}
+            if b != "dem":
+                pos = v[v > 0]
+                row["looks_linear"] = bool(row["frac_negative"] < 0.01 and row["p99"] < 10)
+                if pos.size:
+                    row["p50_db_if_linear"] = float(np.median(to_db(pos)))
+            bands[b] = row
+        return {
+            "n_samples": self.n_samples,
+            "fields": dict(self.fields),
+            "shapes": self.shapes,
+            "info_keys": self.info_keys,
+            "info_example": self.info_example,
+            "events": dict(sorted(self.per_event.items())),
+            "valid_fraction": self.valid_pixels / max(self.total_pixels, 1),
+            "class_share_valid": {MASK_CLASSES.get(k, str(k)): v / n_valid
+                                  for k, v in sorted(self.class_pixels.items())},
+            "flood_share_by_event": {
+                ev: c.get(2, 0) / max(sum(c.values()), 1)
+                for ev, c in sorted(self.event_class_pixels.items())},
+            "tiles_with_flood": self.tiles_with_flood,
+            "bands": bands,
+        }
+
+
+def summarize(shard: str | Path, limit: int | None = None, stride: int = 8) -> ShardSummary:
+    """One pass over a shard. Band statistics use every `stride`-th pixel per axis."""
+    s = ShardSummary()
+    for smp in iter_samples(shard, limit):
+        s.n_samples += 1
+        for k, v in smp.items():
+            if k == "__key__":
+                continue
+            s.fields[k] += 1
+            if isinstance(v, np.ndarray) and k not in s.shapes:
+                s.shapes[k] = [list(v.shape), str(v.dtype)]
+        info = smp.get("info", {}) if isinstance(smp.get("info"), dict) else {}
+        if not s.info_keys and info:
+            s.info_keys = sorted(info)
+            s.info_example = {k: info[k] for k in s.info_keys
+                              if isinstance(info[k], str | int | float | bool | None)}
+        ev = event_id(info)
+        s.per_event[ev] += 1
+        mask, valid = smp.get("mask"), smp.get("valid_mask")
+        if mask is not None:
+            m = np.asarray(mask).astype(np.int64)
+            vm = (np.asarray(valid) > 0.5) if valid is not None else np.ones(m.shape, bool)
+            s.total_pixels += m.size
+            s.valid_pixels += int(vm.sum())
+            vals, cnts = np.unique(m[vm], return_counts=True)
+            for a, c in zip(vals.tolist(), cnts.tolist(), strict=True):
+                s.class_pixels[a] += c
+                s.event_class_pixels[ev][a] += c
+            s.tiles_with_flood += int(((m == 2) & vm).any())
+        for b in BANDS:
+            if b in smp:
+                s.band_values[b].append(np.asarray(smp[b], np.float32)[::stride, ::stride].ravel())
+    return s
+
+
+def preview(shard: str | Path, out_png: str | Path, n: int = 6) -> Path:
+    """Save a quick-look grid: post VV (dB), pre VV (dB), change, mask — for the first
+    n tiles that contain flood."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    rows = []
+    for smp in iter_samples(shard):
+        if "mask" in smp and (np.asarray(smp["mask"]) == 2).any():
+            rows.append(smp)
+            if len(rows) >= n:
+                break
+    if not rows:
+        raise ValueError(f"no tile with flood pixels in {shard}")
+    fig, axes = plt.subplots(len(rows), 4, figsize=(12, 3 * len(rows)), squeeze=False)
+    for r, smp in zip(axes, rows, strict=True):
+        post, pre = to_db(smp["flood_vv"]), to_db(smp["sec1_vv"])
+        for ax, img, title, kw in [
+            (r[0], post, "post VV dB", {"cmap": "gray", "vmin": -25, "vmax": 0}),
+            (r[1], pre, "pre (sec1) VV dB", {"cmap": "gray", "vmin": -25, "vmax": 0}),
+            (r[2], post - pre, "post - pre dB", {"cmap": "RdBu", "vmin": -10, "vmax": 10}),
+            (r[3], smp["mask"], "mask 0/1/2", {"cmap": "viridis", "vmin": 0, "vmax": 2}),
+        ]:
+            ax.imshow(img, **kw)
+            ax.set_title(f"{title}\n{smp['__key__'][-24:]}", fontsize=8)
+            ax.axis("off")
+    fig.tight_layout()
+    out = Path(out_png)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out, dpi=90)
+    plt.close(fig)
+    return out

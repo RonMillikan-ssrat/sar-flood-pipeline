@@ -685,6 +685,21 @@ def cmd_train_pixels(args) -> int:
     return 0
 
 
+def cmd_kuro_inspect(args) -> int:
+    """Stream a Kuro Siwo GRD webdataset shard and summarize it (spike: confirm format)."""
+    from .kuro import preview, summarize
+
+    summary = summarize(args.shard, args.limit, args.stride).as_dict()
+    text = json.dumps(summary, indent=2, default=str)
+    if args.out:
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out).write_text(text)
+    print(text)
+    if args.preview:
+        print(f"preview -> {preview(args.shard, args.preview, args.preview_tiles)}")
+    return 0
+
+
 def cmd_train_unet(args) -> int:
     import numpy as np
     import rasterio
@@ -1057,6 +1072,15 @@ def main(argv: list[str] | None = None) -> int:
     tu.add_argument("--seed", type=int, default=0)
     tu.add_argument("--device", default="auto", help="auto, cuda or cpu")
     tu.set_defaults(func=cmd_train_unet)
+
+    ki = sub.add_parser("kuro-inspect", help="summarize a Kuro Siwo GRD webdataset shard")
+    ki.add_argument("shard", help="path to shard-XXXXX.tar")
+    ki.add_argument("--limit", type=int, help="stop after N samples")
+    ki.add_argument("--stride", type=int, default=8, help="pixel stride for band statistics")
+    ki.add_argument("--out", help="also write the summary JSON here")
+    ki.add_argument("--preview", help="write a quick-look PNG of flooded tiles here")
+    ki.add_argument("--preview-tiles", type=int, default=6)
+    ki.set_defaults(func=cmd_kuro_inspect)
 
     ml = sub.add_parser("mlflow-log", help="ingest LOAO report(s) into MLflow")
     ml.add_argument("report", nargs="+", help="data/ml/.../*_loao.json")
