@@ -95,3 +95,33 @@ New projects may have no GPU quota for custom training. Check
 **IAM & Admin → Quotas** for "Custom model training" GPUs (e.g. NVIDIA L4 or T4) in
 `us-central1` and request 1 if it shows 0; approval can take a while, so request it now.
 Storing ~170 GB in Standard storage costs a few dollars a month.
+
+## Phase 0 results (2026-11-28/29)
+
+| Check | Result |
+|---|---|
+| Format | 10 fields per tile, float32 `(1, 224, 224)`; backscatter is linear power (median VV -10 dB, VH -15.8 dB); rare outliers > 2000 |
+| Labels | Flood polygons sit on strong post-minus-pre darkening; permanent water is dark on both dates with no change; some darkening is unlabelled (conservative, open-water labels) |
+| Folders vs split | `train_GRD/shard-00004` and `test_GRD/shard-00011` are both event 1111013, a **test** event; 1024 tiles (by `grid_id`) are in both folders, 683 only in train_GRD, 466 only in test_GRD. The folders are not the split: index everything, dedupe by `grid_id`, split by `actid` |
+| TerraMind | `terramind_v1_tiny` (12.3 M params) on the RTX 2080 (8 GB): logits (8, 3, 224, 224), 0.62 s per train step, 0.31 GiB peak, torch 2.15 + CUDA 13.2 |
+| GCP | project `sarflood-geap-rm1`, billing, APIs, bucket `gs://sarflood-geap-rm1-data` (us-central1), $50 budget, ADC |
+
+## Phase 1: index and loader
+
+`kuro-index` reads only the tar headers and `info.json` members and records the byte
+offset of every array, so training seeks directly to a tile (no extraction, no second
+copy of the data). Rows carry `actid`, `grid_id`, `pflood`, `pwater` and the split.
+
+```bash
+cd ~/data/kurosiwo
+uvx --from huggingface_hub hf download orion-ai-lab/Kuro-Siwo-Webdataset \
+    --repo-type dataset --include "train_GRD/*" --local-dir .        # ~47 GB
+cd ~/devl/sar-flood-pipeline
+.venv/bin/sarflood kuro-index ~/data/kurosiwo --out data/kuro/index.jsonl.gz
+.venv/bin/sarflood kuro-stats --split train --n 500
+```
+
+Model inputs (`kuro.model_inputs`): post VV/VH, pre VV/VH (mean of the two pre-flood
+images in linear power), and the two post-minus-pre changes, in dB, clipped and
+standardized; target 0/1/2 with invalid pixels = -1. No DEM, so the same six channels
+can be built for our Sindh and Houston AOIs.

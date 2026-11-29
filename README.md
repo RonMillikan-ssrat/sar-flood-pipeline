@@ -28,7 +28,7 @@ terrain, a drift check flags it, and the model registry refuses to promote it.
 | Held-out test: EMSR629 Shikarpur (AOI02), Jacobabad (AOI03) | `evaluate --rule` | **done** (table below) |
 | Pixel classifiers (logistic regression, gradient boosting), leave-one-AOI-out vs rule A | `features.py`, `pixels.py`, `sarflood train-pixels` | **built** |
 | U-Net (plain PyTorch, ~7.8M params), leave-one-AOI-out vs rule A; fp16 on CUDA | `unet.py`, `sarflood train-unet` | **built** |
-| Deep segmentation on Kuro Siwo (43 events): U-Net and TerraMind, desktop GPU, then Agent Platform (GEAP) Pipelines + GPU training jobs | `gcp/`, `kuro.py`, `sarflood kuro-inspect`, `scripts/terramind_smoke.py` | **phase 0** ([plan](gcp/README.md)) |
+| Deep segmentation on Kuro Siwo (43 events): U-Net and TerraMind, desktop GPU, then Agent Platform (GEAP) Pipelines + GPU training jobs | `gcp/`, `kuro.py`, `sarflood kuro-inspect`, `scripts/terramind_smoke.py` | **phase 1** ([plan](gcp/README.md)) |
 | Track (ingest LOAO reports), register final pixel model, gated promotion, rollback | `tracking.py`, `sarflood mlflow-log / fit-final / registry` (MLflow 3) | **built** |
 | Orchestration: per-event processing (mapped per AOI, SNAP pool of 1), train → log → register → gated promote, rollback | Airflow DAGs `sarflood_process_event`, `sarflood_train_and_register`, `sarflood_rollback_champion` | **built** |
 | Holdout AOIs never used in training (EMSR631 Sanghar/Khipro, EMSR229 Houston): champion vs rule A with all-flood baseline, AUC/AP; logged to MLflow | `sarflood score-holdout`, `ems_legacy.py` | **done** (table below) |

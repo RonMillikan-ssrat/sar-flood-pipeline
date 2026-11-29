@@ -700,6 +700,56 @@ def cmd_kuro_inspect(args) -> int:
     return 0
 
 
+def cmd_kuro_index(args) -> int:
+    """Index every Kuro Siwo shard under ROOT (train_GRD first), dedupe by grid_id,
+    assign the event split, and report per event."""
+    from .kuro import dedupe, index_report, index_shard, read_arrays, write_index
+
+    root = Path(args.root).expanduser()
+    shards = sorted(root.glob("train_GRD/*.tar")) + sorted(root.glob("test_GRD/*.tar"))
+    if not shards:
+        print(f"no shards under {root}/train_GRD or {root}/test_GRD", file=sys.stderr)
+        return 1
+    rows = []
+    for sh in shards:
+        part = index_shard(sh)
+        print(f"indexed {sh.parent.name}/{sh.name}: {len(part)} samples", file=sys.stderr)
+        rows.extend(part)
+    by_grid: dict = {}
+    for r in rows:
+        by_grid.setdefault(r.get("grid_id"), []).append(r)
+    dup_groups = [g for g in by_grid.values() if len(g) > 1]
+    checked = differ = 0
+    for g in dup_groups[: args.verify_dups]:
+        a, b = (read_arrays(r, ("flood_vv", "mask")) for r in g[:2])
+        checked += 1
+        differ += int(any(not (a[k] == b[k]).all() for k in a))
+    kept, dropped = dedupe(rows)
+    out = write_index(kept, args.out)
+    rep = index_report(kept)
+    rep["shards"] = len(shards)
+    rep["samples_indexed"] = len(rows)
+    rep["duplicates_dropped"] = dropped
+    rep["duplicate_check"] = {"pairs_compared": checked, "pairs_with_different_data": differ}
+    rep["index"] = str(out)
+    print(json.dumps(rep, indent=2))
+    return 0
+
+
+def cmd_kuro_stats(args) -> int:
+    """Channel mean/std on random training tiles, to check the provisional scaling."""
+    from .kuro import CH_MEAN, CH_STD, CHANNELS, channel_stats, read_index, split_rows
+
+    rows = split_rows(read_index(args.index), args.split)
+    stats = channel_stats(rows, args.n, args.seed)
+    for i, c in enumerate(CHANNELS):
+        stats[c]["provisional_mean"] = float(CH_MEAN[i, 0, 0])
+        stats[c]["provisional_std"] = float(CH_STD[i, 0, 0])
+    print(json.dumps({"split": args.split, "tiles": min(args.n, len(rows)), "channels": stats},
+                     indent=2))
+    return 0
+
+
 def cmd_train_unet(args) -> int:
     import numpy as np
     import rasterio
@@ -1081,6 +1131,20 @@ def main(argv: list[str] | None = None) -> int:
     ki.add_argument("--preview", help="write a quick-look PNG of flooded tiles here")
     ki.add_argument("--preview-tiles", type=int, default=6)
     ki.set_defaults(func=cmd_kuro_inspect)
+
+    kx = sub.add_parser("kuro-index", help="index Kuro Siwo shards: offsets, event split, dedupe")
+    kx.add_argument("root", help="folder holding train_GRD/ and test_GRD/")
+    kx.add_argument("--out", default="data/kuro/index.jsonl.gz")
+    kx.add_argument("--verify-dups", type=int, default=20,
+                    help="compare the arrays of this many duplicate grid_id pairs")
+    kx.set_defaults(func=cmd_kuro_index)
+
+    ks = sub.add_parser("kuro-stats", help="channel statistics on random indexed tiles")
+    ks.add_argument("--index", default="data/kuro/index.jsonl.gz")
+    ks.add_argument("--split", default="train", choices=["train", "val", "test", "unlisted"])
+    ks.add_argument("--n", type=int, default=500)
+    ks.add_argument("--seed", type=int, default=0)
+    ks.set_defaults(func=cmd_kuro_stats)
 
     ml = sub.add_parser("mlflow-log", help="ingest LOAO report(s) into MLflow")
     ml.add_argument("report", nargs="+", help="data/ml/.../*_loao.json")

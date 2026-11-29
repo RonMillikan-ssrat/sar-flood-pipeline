@@ -211,3 +211,203 @@ def preview(shard: str | Path, out_png: str | Path, n: int = 6) -> Path:
     fig.savefig(out, dpi=90)
     plt.close(fig)
     return out
+
+
+# --------------------------------------------------------------------------------------
+# Phase 1: random-access index, event split, model inputs
+# --------------------------------------------------------------------------------------
+
+# Event split from Kuro Siwo's configs/train/data_config.json (Orion-AI-Lab/KuroSiwo).
+# The Hugging Face folders train_GRD / test_GRD are NOT this split: event 1111013 (a test
+# event) is in both, and 1024 of its tiles are in both folders. Split by actid only.
+SPLITS = {
+    "train": (130, 470, 555, 118, 174, 324, 421, 554, 427, 518, 502, 498, 497, 496, 492,
+              147, 267, 273, 275, 417, 567, 1111011, 1111004, 1111009, 1111010, 1111006,
+              1111005),
+    "val": (514, 559, 279, 520, 437, 1111003, 1111008),
+    "test": (321, 561, 445, 562, 411, 1111002, 277, 1111007, 205, 1111013),
+}
+SPLIT_OF = {a: s for s, acts in SPLITS.items() for a in acts}
+INFO_FIELDS = ("actid", "aoiid", "flood_date", "grid_id", "pflood", "pwater", "pcovered")
+ARRAY_FIELDS = BANDS + ("mask", "valid_mask")
+
+
+def index_shard(shard: str | Path) -> list[dict]:
+    """One row per sample with the byte offset and size of every array in the tar, so a
+    training loader can seek straight to a tile without extracting or re-scanning.
+    Only the small info.json members are read; array data is skipped over (seek)."""
+    shard = Path(shard)
+    rows: dict[str, dict] = {}
+    with tarfile.open(shard, "r:") as tf:   # uncompressed tar: headers + seeks only
+        for m in tf:
+            if not m.isfile():
+                continue
+            key, fieldname = split_key(m.name)
+            row = rows.setdefault(key, {"shard": str(shard), "key": key, "offsets": {}})
+            name = fieldname.rsplit(".", 1)[0]
+            if fieldname.endswith(".json"):
+                info = json.loads(tf.extractfile(m).read())
+                for k in INFO_FIELDS:
+                    row[k] = info.get(k)
+            else:
+                row["offsets"][name] = (m.offset_data, m.size)
+    out = []
+    for row in rows.values():
+        row["split"] = SPLIT_OF.get(row.get("actid"), "unlisted")
+        row["complete"] = all(f in row["offsets"] for f in ARRAY_FIELDS)
+        out.append(row)
+    return out
+
+
+def dedupe(rows: list[dict]) -> tuple[list[dict], int]:
+    """Keep the first row per grid_id (pass train_GRD shards first). Returns rows, n_dropped."""
+    seen, out = set(), []
+    for r in rows:
+        g = r.get("grid_id") or f"{r['shard']}:{r['key']}"
+        if g in seen:
+            continue
+        seen.add(g)
+        out.append(r)
+    return out, len(rows) - len(out)
+
+
+def write_index(rows: list[dict], path: str | Path) -> Path:
+    import gzip
+
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with gzip.open(path, "wt") as f:
+        for r in rows:
+            f.write(json.dumps(r) + "\n")
+    return path
+
+
+def read_index(path: str | Path) -> list[dict]:
+    import gzip
+
+    with gzip.open(path, "rt") as f:
+        return [json.loads(line) for line in f]
+
+
+def read_arrays(row: dict, fields=ARRAY_FIELDS, fh=None) -> dict[str, np.ndarray]:
+    """Read selected arrays of one indexed sample by seeking into its shard."""
+    own = fh is None
+    fh = fh or open(row["shard"], "rb")  # noqa: SIM115 (closed below when we own it)
+    try:
+        out = {}
+        for f in fields:
+            off, size = row["offsets"][f]
+            fh.seek(off)
+            out[f] = _decode(f + ".npy", fh.read(size))
+        return out
+    finally:
+        if own:
+            fh.close()
+
+
+# Model inputs: post and pre-flood VV/VH in dB plus their change. Pre-flood is the mean
+# of the two pre-flood images in linear power (less speckle and seasonal noise) before dB.
+# The DEM is left out on purpose: our Sindh/Houston AOIs have no DEM channel yet, and the
+# cross-dataset test needs identical inputs.
+CHANNELS = ("post_vv", "post_vh", "pre_vv", "pre_vh", "d_vv", "d_vh")
+DB_CLIP = (-30.0, 5.0)
+DIFF_CLIP = (-15.0, 15.0)
+# Provisional standardization: levels use TerraMind's S1GRD pre-training statistics (dB),
+# so U-Net and TerraMind see the same scaling; change channels use 0 +/- 3 dB.
+# `channel_stats` on training tiles checks these.
+CH_MEAN = np.array([-12.599, -20.293, -12.599, -20.293, 0.0, 0.0], np.float32)[:, None, None]
+CH_STD = np.array([5.195, 5.890, 5.195, 5.890, 3.0, 3.0], np.float32)[:, None, None]
+IGNORE = -1
+
+
+def model_inputs(a: dict[str, np.ndarray], standardize: bool = True):
+    """Arrays of one sample -> (x [6, H, W] float32, y [H, W] int64 with invalid = -1)."""
+    post_vv = np.clip(to_db(a["flood_vv"]), *DB_CLIP)
+    post_vh = np.clip(to_db(a["flood_vh"]), *DB_CLIP)
+    pre_vv = np.clip(to_db(0.5 * (a["sec1_vv"] + a["sec2_vv"])), *DB_CLIP)
+    pre_vh = np.clip(to_db(0.5 * (a["sec1_vh"] + a["sec2_vh"])), *DB_CLIP)
+    x = np.stack([post_vv, post_vh, pre_vv, pre_vh,
+                  np.clip(post_vv - pre_vv, *DIFF_CLIP), np.clip(post_vh - pre_vh, *DIFF_CLIP)])
+    if standardize:
+        x = (x - CH_MEAN) / CH_STD
+    y = np.asarray(a["mask"]).astype(np.int64)
+    y[np.asarray(a["valid_mask"]) < 0.5] = IGNORE
+    return x.astype(np.float32), y
+
+
+def channel_stats(rows: list[dict], n: int = 500, seed: int = 0, stride: int = 4) -> dict:
+    """Mean/std of the unstandardized channels on valid pixels of n random rows."""
+    rng = np.random.default_rng(seed)
+    pick = rng.choice(len(rows), size=min(n, len(rows)), replace=False)
+    vals = [[] for _ in CHANNELS]
+    for i in pick:
+        x, y = model_inputs(read_arrays(rows[i]), standardize=False)
+        ok = (y != IGNORE)[::stride, ::stride]
+        for c in range(len(CHANNELS)):
+            vals[c].append(x[c, ::stride, ::stride][ok])
+    out = {}
+    for c, name in enumerate(CHANNELS):
+        v = np.concatenate(vals[c])
+        out[name] = {"mean": float(v.mean()), "std": float(v.std())}
+    return out
+
+
+class KuroTiles:
+    """Map-style dataset over index rows; works with torch DataLoader (numpy arrays are
+    collated to tensors) without importing torch here. File handles are opened lazily
+    per process, so it is safe with forked DataLoader workers."""
+
+    def __init__(self, rows: list[dict], standardize: bool = True):
+        self.rows = [r for r in rows if r.get("complete", True)]
+        self.standardize = standardize
+        self._fh: dict = {}
+        self._pid = None
+
+    def __len__(self) -> int:
+        return len(self.rows)
+
+    def _handle(self, shard: str):
+        import os
+
+        if self._pid != os.getpid():
+            self._fh, self._pid = {}, os.getpid()
+        if shard not in self._fh:
+            self._fh[shard] = open(shard, "rb")  # noqa: SIM115 (kept open per worker)
+        return self._fh[shard]
+
+    def __getitem__(self, i: int):
+        r = self.rows[i]
+        return model_inputs(read_arrays(r, fh=self._handle(r["shard"])), self.standardize)
+
+
+def split_rows(rows: list[dict], split: str) -> list[dict]:
+    return [r for r in rows if r["split"] == split and r.get("complete", True)]
+
+
+def index_report(rows: list[dict]) -> dict:
+    """Per-event and per-split counts of an index (after dedupe)."""
+    by_event: dict = defaultdict(lambda: {"tiles": 0, "pflood_sum": 0.0, "flood_tiles": 0,
+                                          "folders": Counter()})
+    for r in rows:
+        e = by_event[r.get("actid")]
+        e["split"] = r["split"]
+        e["tiles"] += 1
+        e["pflood_sum"] += float(r.get("pflood") or 0.0)
+        e["flood_tiles"] += int((r.get("pflood") or 0) > 0)
+        e["folders"][Path(r["shard"]).parent.name] += 1
+    events = {str(a): {"split": e["split"], "tiles": e["tiles"],
+                       "flood_tiles": e["flood_tiles"],
+                       "mean_pflood_pct": round(e["pflood_sum"] / e["tiles"], 2),
+                       "folders": dict(e["folders"])}
+              for a, e in sorted(by_event.items(), key=lambda kv: (str(kv[1]["split"]),
+                                                                    str(kv[0])))}
+    splits: dict = defaultdict(lambda: {"events": 0, "tiles": 0})
+    for e in events.values():
+        splits[e["split"]]["events"] += 1
+        splits[e["split"]]["tiles"] += e["tiles"]
+    present = {r.get("actid") for r in rows}
+    missing = {s: " ".join(str(a) for a in sorted(set(acts) - present)) or "none"
+               for s, acts in SPLITS.items()}
+    return {"splits": dict(splits), "events_missing_from_index": missing,
+            "incomplete_samples": sum(not r.get("complete", True) for r in rows),
+            "events": events}
